@@ -2,7 +2,7 @@
 
 ![CI/CD](https://github.com/SidAhmed200/cloud-native-task-api/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/Python-3.12-blue)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688)
 ![Terraform](https://img.shields.io/badge/IaC-Terraform-7B42BC)
 ![Kubernetes](https://img.shields.io/badge/K8s-ready-326CE5)
 
