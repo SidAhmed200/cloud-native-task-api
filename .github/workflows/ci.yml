@@ -1,0 +1,111 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-test:
+    name: Lint & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest --cov=app --cov-report=term-missing --cov-fail-under=90
+
+  integration:
+    name: Integration test (PostgreSQL)
+    runs-on: ubuntu-latest
+    needs: lint-test
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tasks
+          POSTGRES_PASSWORD: tasks
+          POSTGRES_DB: tasks
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U tasks" --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://tasks:tasks@localhost:5432/tasks
+      JWT_SECRET: ci-only-secret-value-with-32-characters
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Smoke test against a real PostgreSQL
+        run: |
+          uvicorn app.main:app --port 8000 &
+          sleep 5
+          curl -fsS localhost:8000/health/ready
+          curl -fsS -X POST localhost:8000/auth/register -H 'Content-Type: application/json' \
+            -d '{"email":"ci@example.com","password":"ci-password"}'
+          TOKEN=$(curl -fsS -X POST localhost:8000/auth/token -d 'username=ci@example.com&password=ci-password' | python -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+          curl -fsS -X POST localhost:8000/tasks -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"title":"from CI"}'
+
+  iac:
+    name: Terraform & Kubernetes validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive
+        working-directory: infra/terraform
+      - run: terraform init -backend=false && terraform validate
+        working-directory: infra/terraform
+      - name: Validate Kubernetes manifests
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
+          ./kubeconform -strict -summary k8s/
+
+  docker:
+    name: Build, scan & publish image
+    runs-on: ubuntu-latest
+    needs: [lint-test, integration]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: task-api:${{ github.sha }}
+      - name: Scan image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: task-api:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Log in to GHCR
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push to GHCR
+        if: github.ref == 'refs/heads/main'
+        run: |
+          IMAGE=ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          docker tag task-api:${{ github.sha }} $IMAGE:${{ github.sha }}
+          docker tag task-api:${{ github.sha }} $IMAGE:latest
+          docker push $IMAGE:${{ github.sha }}
+          docker push $IMAGE:latest
